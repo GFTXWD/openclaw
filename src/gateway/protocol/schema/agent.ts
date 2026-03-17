@@ -4,9 +4,11 @@ import { InputProvenanceSchema, NonEmptyString, SessionLabelString } from "./pri
 export const AgentInternalEventSchema = Type.Object(
   {
     type: Type.Literal("task_completion"),
-    source: Type.String({ enum: ["subagent", "cron"] }),
+    source: Type.String({ enum: ["subagent", "cron", "acp"] }),
     childSessionKey: Type.String(),
     childSessionId: Type.Optional(Type.String()),
+    childRunId: Type.Optional(Type.String()),
+    workerAgentId: Type.Optional(Type.String()),
     announceType: Type.String(),
     taskLabel: Type.String(),
     status: Type.String({ enum: ["ok", "timeout", "error", "unknown"] }),
@@ -14,6 +16,8 @@ export const AgentInternalEventSchema = Type.Object(
     result: Type.String(),
     statsLine: Type.Optional(Type.String()),
     replyInstruction: Type.String(),
+    receiptRef: Type.Optional(Type.String()),
+    dedupeKey: Type.Optional(Type.String()),
   },
   { additionalProperties: false },
 );

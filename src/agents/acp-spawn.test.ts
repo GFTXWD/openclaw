@@ -35,6 +35,7 @@ const hoisted = vi.hoisted(() => {
   const initializeSessionMock = vi.fn();
   const startAcpSpawnParentStreamRelayMock = vi.fn();
   const resolveAcpSpawnStreamLogPathMock = vi.fn();
+  const registerAcpCompletionRunMock = vi.fn();
   const loadSessionStoreMock = vi.fn();
   const resolveStorePathMock = vi.fn();
   const resolveSessionTranscriptFileMock = vi.fn();
@@ -53,6 +54,7 @@ const hoisted = vi.hoisted(() => {
     initializeSessionMock,
     startAcpSpawnParentStreamRelayMock,
     resolveAcpSpawnStreamLogPathMock,
+    registerAcpCompletionRunMock,
     loadSessionStoreMock,
     resolveStorePathMock,
     resolveSessionTranscriptFileMock,
@@ -143,6 +145,10 @@ vi.mock("./acp-spawn-parent-stream.js", () => ({
     hoisted.startAcpSpawnParentStreamRelayMock(...args),
   resolveAcpSpawnStreamLogPath: (...args: unknown[]) =>
     hoisted.resolveAcpSpawnStreamLogPathMock(...args),
+}));
+
+vi.mock("./acp-completion-registry.js", () => ({
+  registerAcpCompletionRun: (...args: unknown[]) => hoisted.registerAcpCompletionRunMock(...args),
 }));
 
 const { spawnAcpDirect } = await import("./acp-spawn.js");
@@ -298,6 +304,7 @@ describe("spawnAcpDirect", () => {
     hoisted.resolveAcpSpawnStreamLogPathMock
       .mockReset()
       .mockReturnValue("/tmp/sess-main.acp-stream.jsonl");
+    hoisted.registerAcpCompletionRunMock.mockReset();
     hoisted.resolveStorePathMock.mockReset().mockReturnValue("/tmp/codex-sessions.json");
     hoisted.loadSessionStoreMock.mockReset().mockImplementation(() => {
       const store: Record<string, { sessionId: string; updatedAt: number }> = {};
@@ -384,6 +391,15 @@ describe("spawnAcpDirect", () => {
     expect(transcriptCalls).toHaveLength(2);
     expect(transcriptCalls[0]?.threadId).toBeUndefined();
     expect(transcriptCalls[1]?.threadId).toBe("child-thread");
+    expect(hoisted.registerAcpCompletionRunMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        runId: "run-1",
+        childSessionKey: result.childSessionKey,
+        childAgentId: "codex",
+        parentSessionKey: "agent:main:main",
+        spawnMode: "session",
+      }),
+    );
   });
 
   it("does not inline delivery for fresh oneshot ACP runs", async () => {

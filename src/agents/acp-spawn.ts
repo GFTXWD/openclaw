@@ -47,18 +47,22 @@ import {
   resolveAcpSpawnStreamLogPath,
   startAcpSpawnParentStreamRelay,
 } from "./acp-spawn-parent-stream.js";
+import {
+  ACP_SPAWN_MODES,
+  ACP_SPAWN_SANDBOX_MODES,
+  ACP_SPAWN_STREAM_TARGETS,
+  type SpawnAcpMode,
+  type SpawnAcpSandboxMode,
+  type SpawnAcpStreamTarget,
+} from "./acp-spawn.constants.js";
 import { resolveAgentConfig, resolveDefaultAgentId } from "./agent-scope.js";
 import { resolveSandboxRuntimeStatus } from "./sandbox/runtime-status.js";
 import { resolveInternalSessionKey, resolveMainSessionAlias } from "./tools/sessions-helpers.js";
 
 const log = createSubsystemLogger("agents/acp-spawn");
 
-export const ACP_SPAWN_MODES = ["run", "session"] as const;
-export type SpawnAcpMode = (typeof ACP_SPAWN_MODES)[number];
-export const ACP_SPAWN_SANDBOX_MODES = ["inherit", "require"] as const;
-export type SpawnAcpSandboxMode = (typeof ACP_SPAWN_SANDBOX_MODES)[number];
-export const ACP_SPAWN_STREAM_TARGETS = ["parent"] as const;
-export type SpawnAcpStreamTarget = (typeof ACP_SPAWN_STREAM_TARGETS)[number];
+export { ACP_SPAWN_MODES, ACP_SPAWN_SANDBOX_MODES, ACP_SPAWN_STREAM_TARGETS };
+export type { SpawnAcpMode, SpawnAcpSandboxMode, SpawnAcpStreamTarget };
 
 export type SpawnAcpParams = {
   task: string;
@@ -726,6 +730,19 @@ export async function spawnAcpDirect(
       error: summarizeError(err),
       childSessionKey: sessionKey,
     };
+  }
+
+  if (parentSessionKey) {
+    const { registerAcpCompletionRun } = await import("./acp-completion-registry.js");
+    registerAcpCompletionRun({
+      runId: childRunId,
+      childSessionKey: sessionKey,
+      childAgentId: targetAgentId,
+      parentSessionKey,
+      requesterOrigin,
+      taskLabel: params.label || targetAgentId,
+      spawnMode,
+    });
   }
 
   if (effectiveStreamToParent && parentSessionKey) {
