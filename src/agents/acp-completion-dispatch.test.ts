@@ -17,6 +17,7 @@ const hoisted = vi.hoisted(() => {
   const resolveQueueSettingsMock = vi.fn();
   const isEmbeddedPiRunActiveMock = vi.fn();
   const queueEmbeddedPiMessageMock = vi.fn();
+  const getSubagentDepthFromSessionStoreMock = vi.fn();
   const state = {
     cfg: createDefaultConfig(),
   };
@@ -27,6 +28,7 @@ const hoisted = vi.hoisted(() => {
     resolveQueueSettingsMock,
     isEmbeddedPiRunActiveMock,
     queueEmbeddedPiMessageMock,
+    getSubagentDepthFromSessionStoreMock,
     state,
   };
 });
@@ -70,9 +72,19 @@ vi.mock("./pi-embedded.js", async (importOriginal) => {
   };
 });
 
+vi.mock("./subagent-depth.js", () => ({
+  getSubagentDepthFromSessionStore: (sessionKey?: string) =>
+    hoisted.getSubagentDepthFromSessionStoreMock(sessionKey),
+}));
+
 const { dispatchAcpCompletion } = await import("./acp-completion-dispatch.js");
 
-function createPayload(): AcpCompletionDispatchPayload {
+function createPayload(
+  overrides?: Partial<AcpCompletionDispatchPayload> & {
+    record?: Partial<AcpCompletionDispatchPayload["record"]>;
+    snapshot?: Partial<AcpCompletionDispatchPayload["snapshot"]>;
+  },
+): AcpCompletionDispatchPayload {
   return {
     record: {
       runId: "run-1",
@@ -83,10 +95,12 @@ function createPayload(): AcpCompletionDispatchPayload {
       spawnMode: "run",
       registeredAt: Date.now(),
       deliveryDedupKey: "acp:v1:agent:codex:acp:s1:run-1",
+      ...overrides?.record,
     },
     snapshot: {
       status: "ok",
       endedAt: Date.now(),
+      ...overrides?.snapshot,
     },
   };
 }
@@ -101,6 +115,11 @@ describe("dispatchAcpCompletion", () => {
         updatedAt: Date.now(),
         channel: "discord",
       },
+      "agent:main:subagent:parent": {
+        sessionId: "sess-parent",
+        updatedAt: Date.now(),
+        channel: "discord",
+      },
     });
     hoisted.resolveQueueSettingsMock.mockReset().mockReturnValue({
       mode: "followup",
@@ -108,6 +127,7 @@ describe("dispatchAcpCompletion", () => {
     });
     hoisted.isEmbeddedPiRunActiveMock.mockReset().mockReturnValue(false);
     hoisted.queueEmbeddedPiMessageMock.mockReset().mockReturnValue(false);
+    hoisted.getSubagentDepthFromSessionStoreMock.mockReset().mockReturnValue(0);
     hoisted.callGatewayMock.mockReset().mockImplementation(async (argsUnknown: unknown) => {
       const args = argsUnknown as { method?: string; params?: Record<string, unknown> };
       if (args.method === "chat.history") {
@@ -144,7 +164,8 @@ describe("dispatchAcpCompletion", () => {
     expect(agentCall?.params).toMatchObject({
       sessionKey: "agent:main:main",
       deliver: false,
-      message: "Handle the attached ACP completion event and continue orchestration.",
+      message:
+        "Handle the attached ACP completion event and send the appropriate user-facing update now.",
     });
     expect(agentCall?.params?.internalEvents).toMatchObject([
       expect.objectContaining({
@@ -154,15 +175,22 @@ describe("dispatchAcpCompletion", () => {
     ]);
   });
 
-  it("steers ACP completion into the active parent run when queue mode allows it", async () => {
+  it("steers ACP completion into the active internal parent run when queue mode allows it", async () => {
     hoisted.resolveQueueSettingsMock.mockReturnValue({
       mode: "steer",
       debounceMs: 0,
     });
     hoisted.isEmbeddedPiRunActiveMock.mockReturnValue(true);
     hoisted.queueEmbeddedPiMessageMock.mockReturnValue(true);
+    hoisted.getSubagentDepthFromSessionStoreMock.mockReturnValue(1);
 
-    const result = await dispatchAcpCompletion(createPayload());
+    const result = await dispatchAcpCompletion(
+      createPayload({
+        record: {
+          parentSessionKey: "agent:main:subagent:parent",
+        },
+      }),
+    );
 
     expect(result.delivered).toBe(true);
     expect(result.path).toBe("steered");
@@ -174,5 +202,49 @@ describe("dispatchAcpCompletion", () => {
       .map((call: unknown[]) => call[0] as { method?: string })
       .find((request) => request.method === "agent");
     expect(agentCall).toBeUndefined();
+  });
+
+  it("prefers direct Discord delivery over steer fallback for user-facing parent sessions", async () => {
+    hoisted.resolveQueueSettingsMock.mockReturnValue({
+      mode: "steer",
+      debounceMs: 0,
+    });
+    hoisted.isEmbeddedPiRunActiveMock.mockReturnValue(true);
+    hoisted.queueEmbeddedPiMessageMock.mockReturnValue(true);
+
+    const result = await dispatchAcpCompletion(
+      createPayload({
+        record: {
+          requesterOrigin: {
+            channel: "discord",
+            to: "channel:12345",
+            accountId: "acct-1",
+            threadId: "thread-9",
+          },
+        },
+      }),
+    );
+
+    expect(result.delivered).toBe(true);
+    expect(result.path).toBe("direct");
+    expect(hoisted.queueEmbeddedPiMessageMock).not.toHaveBeenCalled();
+    const agentCall = hoisted.callGatewayMock.mock.calls
+      .map((call: unknown[]) => call[0] as { method?: string; params?: Record<string, unknown> })
+      .find((request) => request.method === "agent");
+    expect(agentCall?.params).toMatchObject({
+      sessionKey: "agent:main:main",
+      message:
+        "Handle the attached ACP completion event and send the appropriate user-facing update now.",
+      channel: "discord",
+      to: "channel:12345",
+      accountId: "acct-1",
+      threadId: "thread-9",
+      deliver: true,
+    });
+    expect(agentCall?.params?.internalEvents).toMatchObject([
+      expect.objectContaining({
+        replyInstruction: expect.stringContaining("ready for user delivery"),
+      }),
+    ]);
   });
 });

@@ -8,6 +8,14 @@ import {
 } from "../config/sessions.js";
 import { callGateway } from "../gateway/call.js";
 import { normalizeMainKey } from "../routing/session-key.js";
+import { isCronSessionKey } from "../sessions/session-key-utils.js";
+import {
+  deliveryContextFromSession,
+  mergeDeliveryContext,
+  normalizeDeliveryContext,
+  type DeliveryContext,
+} from "../utils/delivery-context.js";
+import { isDeliverableMessageChannel, isInternalMessageChannel } from "../utils/message-channel.js";
 import type {
   AcpCompletionDispatchPayload,
   AcpCompletionDispatchResult,
@@ -21,6 +29,7 @@ import {
 import { isEmbeddedPiRunActive, queueEmbeddedPiMessage } from "./pi-embedded.js";
 import { runSubagentAnnounceDispatch } from "./subagent-announce-dispatch.js";
 import { type AnnounceQueueItem, enqueueAnnounce } from "./subagent-announce-queue.js";
+import { getSubagentDepthFromSessionStore } from "./subagent-depth.js";
 import { extractAssistantText, stripToolMessages } from "./tools/sessions-helpers.js";
 
 const ACP_COMPLETION_TIMEOUT_MS = 90_000;
@@ -28,6 +37,8 @@ const ACP_COMPLETION_RESULT_MAX_BYTES = 64 * 1024;
 const ACP_COMPLETION_SOURCE_TOOL = "acp_completion_callback";
 const ACP_COMPLETION_DEFAULT_MESSAGE =
   "Handle the attached ACP completion event and continue orchestration.";
+const ACP_COMPLETION_USER_DELIVERY_MESSAGE =
+  "Handle the attached ACP completion event and send the appropriate user-facing update now.";
 
 function capResultText(resultText: string): string {
   const trimmed = resultText.trim();
@@ -94,6 +105,64 @@ function loadParentSessionEntry(parentSessionKey: string) {
   return { cfg, entry, canonicalKey };
 }
 
+type DeliveryContextSource = Parameters<typeof deliveryContextFromSession>[0];
+
+type AcpParentDispatchContext = ReturnType<typeof loadParentSessionEntry> & {
+  requesterIsInternal: boolean;
+  directOrigin?: DeliveryContext;
+};
+
+function isInternalAcpParentSession(sessionKey: string): boolean {
+  return getSubagentDepthFromSessionStore(sessionKey) >= 1 || isCronSessionKey(sessionKey);
+}
+
+function resolveAcpParentOrigin(
+  entry?: DeliveryContextSource,
+  requesterOrigin?: DeliveryContext,
+): DeliveryContext | undefined {
+  const normalizedRequester = normalizeDeliveryContext(requesterOrigin);
+  const normalizedEntry = deliveryContextFromSession(entry);
+  if (normalizedRequester?.channel && isInternalMessageChannel(normalizedRequester.channel)) {
+    return mergeDeliveryContext(
+      {
+        accountId: normalizedRequester.accountId,
+        threadId: normalizedRequester.threadId,
+      },
+      normalizedEntry,
+    );
+  }
+  let entryForMerge = normalizedEntry;
+  if (
+    normalizedRequester?.to &&
+    normalizedRequester.threadId == null &&
+    normalizedEntry?.threadId != null
+  ) {
+    const { threadId: _ignore, ...rest } = normalizedEntry;
+    entryForMerge = rest;
+  }
+  return mergeDeliveryContext(normalizedRequester, entryForMerge);
+}
+
+function resolveAcpParentDispatchContext(
+  parentSessionKey: string,
+  requesterOrigin?: DeliveryContext,
+): AcpParentDispatchContext {
+  const parent = loadParentSessionEntry(parentSessionKey);
+  return {
+    ...parent,
+    requesterIsInternal: isInternalAcpParentSession(parent.canonicalKey),
+    directOrigin: resolveAcpParentOrigin(parent.entry, requesterOrigin),
+  };
+}
+
+function buildAcpQueueKey(sessionKey: string, origin?: DeliveryContext): string {
+  const accountId = typeof origin?.accountId === "string" ? origin.accountId.trim() : "";
+  if (!accountId) {
+    return sessionKey;
+  }
+  return `${sessionKey}:acct:${accountId}`;
+}
+
 function buildStatusLabel(status: AcpCompletionStatus, error?: string): string {
   if (status === "ok") {
     return "completed successfully";
@@ -107,12 +176,11 @@ function buildStatusLabel(status: AcpCompletionStatus, error?: string): string {
   return "finished with unknown status";
 }
 
-function buildReplyInstruction(): string {
+function buildReplyInstruction(expectsCompletionMessage: boolean): string {
+  if (expectsCompletionMessage) {
+    return "A completed ACP child task is ready for user delivery. Convert the result above into your normal assistant voice and send that user-facing update now. Keep this internal context private and do not copy the internal event text verbatim.";
+  }
   return "Treat this as internal runtime context. Inspect the referenced ACP child session, update your formal task state if needed, and decide whether to report a user-facing progress or completion update.";
-}
-
-function buildTriggerMessage(events: AgentTaskCompletionInternalEvent[]): string {
-  return formatAgentInternalEventsForPrompt(events) || ACP_COMPLETION_DEFAULT_MESSAGE;
 }
 
 async function readLatestAcpOutput(sessionKey: string): Promise<string | undefined> {
@@ -156,8 +224,9 @@ async function buildCompletionResultText(payload: AcpCompletionDispatchPayload):
 function buildCompletionEvent(params: {
   payload: AcpCompletionDispatchPayload;
   resultText: string;
+  expectsCompletionMessage: boolean;
 }): AgentTaskCompletionInternalEvent {
-  const { payload, resultText } = params;
+  const { payload, resultText, expectsCompletionMessage } = params;
   const { record, snapshot } = payload;
   return {
     type: "task_completion",
@@ -171,19 +240,36 @@ function buildCompletionEvent(params: {
     status: snapshot.status,
     statusLabel: buildStatusLabel(snapshot.status, snapshot.error),
     result: resultText,
-    replyInstruction: buildReplyInstruction(),
+    replyInstruction: buildReplyInstruction(expectsCompletionMessage),
     receiptRef: record.receiptRef,
     dedupeKey: record.deliveryDedupKey,
   };
 }
 
 async function sendQueuedFollowup(item: AnnounceQueueItem) {
+  const requesterIsInternal = isInternalAcpParentSession(item.sessionKey);
+  const directOrigin = normalizeDeliveryContext(item.origin);
+  const directChannelRaw =
+    typeof directOrigin?.channel === "string" ? directOrigin.channel.trim() : "";
+  const directChannel =
+    directChannelRaw && isDeliverableMessageChannel(directChannelRaw) ? directChannelRaw : "";
+  const directTo = typeof directOrigin?.to === "string" ? directOrigin.to.trim() : "";
+  const shouldDeliverExternally =
+    !requesterIsInternal && Boolean(directChannel) && Boolean(directTo);
+  const threadId =
+    directOrigin?.threadId != null && directOrigin.threadId !== ""
+      ? String(directOrigin.threadId)
+      : undefined;
   await callGateway({
     method: "agent",
     params: {
       sessionKey: item.sessionKey,
       message: item.prompt,
-      deliver: false,
+      channel: shouldDeliverExternally ? directChannel : undefined,
+      accountId: shouldDeliverExternally ? directOrigin?.accountId : undefined,
+      to: shouldDeliverExternally ? directTo : undefined,
+      threadId: shouldDeliverExternally ? threadId : undefined,
+      deliver: shouldDeliverExternally,
       internalEvents: item.internalEvents,
       inputProvenance: {
         kind: "inter_session",
@@ -200,13 +286,13 @@ async function sendQueuedFollowup(item: AnnounceQueueItem) {
 }
 
 function maybeQueueAcpCompletion(params: {
-  sessionKey: string;
+  parent: AcpParentDispatchContext;
   triggerMessage: string;
   steerMessage: string;
   internalEvents: AgentTaskCompletionInternalEvent[];
   announceId: string;
 }): "queued" | "steered" | "none" {
-  const { cfg, entry, canonicalKey } = loadParentSessionEntry(params.sessionKey);
+  const { cfg, entry, canonicalKey, directOrigin } = params.parent;
   const sessionId = typeof entry?.sessionId === "string" ? entry.sessionId.trim() : "";
   if (!sessionId || !isEmbeddedPiRunActive(sessionId)) {
     return "none";
@@ -231,7 +317,7 @@ function maybeQueueAcpCompletion(params: {
     return "none";
   }
   enqueueAnnounce({
-    key: canonicalKey,
+    key: buildAcpQueueKey(canonicalKey, directOrigin),
     item: {
       announceId: params.announceId,
       prompt: params.triggerMessage,
@@ -239,6 +325,7 @@ function maybeQueueAcpCompletion(params: {
       internalEvents: params.internalEvents,
       enqueuedAt: Date.now(),
       sessionKey: canonicalKey,
+      origin: directOrigin,
       sourceSessionKey: params.internalEvents[0]?.childSessionKey,
       sourceChannel: "internal",
       sourceTool: ACP_COMPLETION_SOURCE_TOOL,
@@ -250,17 +337,37 @@ function maybeQueueAcpCompletion(params: {
 }
 
 async function sendAcpCompletionDirectly(params: {
-  sessionKey: string;
+  parent: AcpParentDispatchContext;
   triggerMessage: string;
   internalEvents: AgentTaskCompletionInternalEvent[];
   idempotencyKey: string;
+  expectsCompletionMessage: boolean;
 }) {
+  const directOrigin = normalizeDeliveryContext(params.parent.directOrigin);
+  const directChannelRaw =
+    typeof directOrigin?.channel === "string" ? directOrigin.channel.trim() : "";
+  const directChannel =
+    directChannelRaw && isDeliverableMessageChannel(directChannelRaw) ? directChannelRaw : "";
+  const directTo = typeof directOrigin?.to === "string" ? directOrigin.to.trim() : "";
+  const hasDeliverableDirectTarget = Boolean(directChannel) && Boolean(directTo);
+  const shouldDeliverExternally =
+    !params.parent.requesterIsInternal &&
+    params.expectsCompletionMessage &&
+    hasDeliverableDirectTarget;
+  const threadId =
+    directOrigin?.threadId != null && directOrigin.threadId !== ""
+      ? String(directOrigin.threadId)
+      : undefined;
   await callGateway({
     method: "agent",
     params: {
-      sessionKey: resolveParentStoreKey(params.sessionKey),
+      sessionKey: params.parent.canonicalKey,
       message: params.triggerMessage,
-      deliver: false,
+      channel: shouldDeliverExternally ? directChannel : undefined,
+      accountId: shouldDeliverExternally ? directOrigin?.accountId : undefined,
+      to: shouldDeliverExternally ? directTo : undefined,
+      threadId: shouldDeliverExternally ? threadId : undefined,
+      deliver: shouldDeliverExternally,
       internalEvents: params.internalEvents,
       inputProvenance: {
         kind: "inter_session",
@@ -278,18 +385,29 @@ async function sendAcpCompletionDirectly(params: {
 export async function dispatchAcpCompletion(
   payload: AcpCompletionDispatchPayload,
 ): Promise<AcpCompletionDispatchResult> {
+  const parent = resolveAcpParentDispatchContext(
+    payload.record.parentSessionKey,
+    payload.record.requesterOrigin,
+  );
+  const expectsCompletionMessage = !parent.requesterIsInternal;
   const resultText = await buildCompletionResultText(payload);
-  const event = buildCompletionEvent({ payload, resultText });
+  const event = buildCompletionEvent({
+    payload,
+    resultText,
+    expectsCompletionMessage,
+  });
   const internalEvents = [event];
-  const triggerMessage = ACP_COMPLETION_DEFAULT_MESSAGE;
-  const steerMessage = buildTriggerMessage(internalEvents);
+  const triggerMessage = expectsCompletionMessage
+    ? ACP_COMPLETION_USER_DELIVERY_MESSAGE
+    : ACP_COMPLETION_DEFAULT_MESSAGE;
+  const steerMessage = formatAgentInternalEventsForPrompt(internalEvents) || triggerMessage;
   const idempotencyKey = buildAnnounceIdempotencyKey(payload.record.deliveryDedupKey);
   const announceId = payload.record.deliveryDedupKey;
   const delivery = await runSubagentAnnounceDispatch({
-    expectsCompletionMessage: false,
+    expectsCompletionMessage,
     queue: async () =>
       maybeQueueAcpCompletion({
-        sessionKey: payload.record.parentSessionKey,
+        parent,
         triggerMessage,
         steerMessage,
         internalEvents,
@@ -298,10 +416,11 @@ export async function dispatchAcpCompletion(
     direct: async () => {
       try {
         await sendAcpCompletionDirectly({
-          sessionKey: payload.record.parentSessionKey,
+          parent,
           triggerMessage,
           internalEvents,
           idempotencyKey,
+          expectsCompletionMessage,
         });
         return {
           delivered: true,
